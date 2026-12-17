@@ -11,7 +11,8 @@ import netifaces
 import gevent
 import rdflib
 from bacpypes3.app import Application
-from bacpypes3.apdu import AbortPDU, AbortReason, ErrorRejectAbortNack, Error
+from bacpypes3.apdu import AbortPDU, AbortReason, ErrorRejectAbortNack, Error, IAmRequest
+from bacpypes3.settings import settings as stack_settings
 from bacpypes3.argparse import SimpleArgumentParser  
 from bacpypes3.comm import ApplicationServiceElement, bind
 from bacpypes3.errors import ExecutionError, PropertyError
@@ -285,6 +286,9 @@ class bacpypes3_scanner:
                 Defaults to None.
         """
         _log.debug("bacpypes3_scanner: init")
+        # Preserve the next hop on received remote addresses and use it for
+        # subsequent reads. Without this, BACpypes3 discards routing evidence.
+        stack_settings.route_aware = True
         self.bacpypes_settings = bacpypes_settings
         self.prev_graph = prev_graph
         self.app_settings = bacpypes_settings
@@ -335,6 +339,15 @@ class bacpypes3_scanner:
         ] = {}
         # Track which routers serve which networks (for network node attributes)
         self.network_to_routers: dict[int, list] = {}
+        # A scanner is created for each scan. Keep endpoint (including UDP port)
+        # identities separate from the legacy IP-only indexes used by the UI.
+        self.device_endpoints: dict[str, BACnetNode] = {}
+        self.router_endpoints: dict[str, BACnetNode] = {}
+        self._enriched_devices: set[tuple] = set()
+        self._device_property_reads: set[tuple] = set()
+        self._bbmd_checks: dict[str, bool] = {}
+        self._router_queries: set[tuple] = set()
+        self._advertised_routers: set[str] = set()
 
         # Scavenge scan configuration
         self.scavenge_enabled = scavenge_enabled
@@ -808,9 +821,10 @@ class bacpypes3_scanner:
             ip: ipaddress.IPv4Address,
         ) -> tuple[ipaddress.IPv4Address, list | None]:
             async with semaphore:
-                return ip, await ase.read_broadcast_distribution_table(
-                    self._to_bacpypes3_address(ip), timeout=2
+                found = await self.check_if_device_is_bbmd(
+                    ase, self._to_bacpypes3_address(ip), timeout=2
                 )
+                return ip, self.scanned_bbmds_bdt.get(ip, []) if found else None
 
         def _parse_bdt(bdt) -> list[ipaddress.IPv4Address]:
             return [
@@ -867,14 +881,9 @@ class bacpypes3_scanner:
                     f"{type(existing_device).__name__} to BBMDNode"
                 )
                 old_iri = existing_device.node_iri
-                stored_properties = [
-                    (p, o) for p, o in graph.predicate_objects(old_iri)
-                    if p != RDF.type
-                ]
-                graph.remove((old_iri, None, None))
+                # BBMD and router/device roles can coexist. Keep existing types
+                # and graph references when adding this role.
                 bbmd_node = BBMDNode(graph, old_iri)
-                for predicate, obj in stored_properties:
-                    bbmd_node.add_connection(predicate, obj)
 
                 self.scanned_bbmds.append(bbmd_node)
                 self.scanned_ipaddress_bbmd[bbmd_ip] = bbmd_node
@@ -1110,6 +1119,7 @@ class bacpypes3_scanner:
             sap.confirmation = _observing_confirmation
 
             await self.set_scanner_node(graph)
+            self._observe_discovery(app, graph)
             await self.get_device_objects(app, ase, graph)
             await self.get_router_networks(app, graph)
             await self.discover_bbmds(ase, graph)
@@ -1120,180 +1130,139 @@ class bacpypes3_scanner:
         finally:
             app.close()
 
+    def _record_router(self, address: Address, networks, graph: Graph, evidence: str) -> BACnetNode:
+        """Record positive routing evidence without polling or replacing graph IDs."""
+        endpoint = str(address)
+        router = self.router_endpoints.get(endpoint)
+        if router is None:
+            existing = self.device_endpoints.get(endpoint)
+            if existing is not None:
+                # Keep all triples and inbound references, including BBMD roles.
+                router = DeviceRouterNode(graph, existing.node_iri)
+            else:
+                router = RouterNode(graph, BACnetURI["//router/" + endpoint])
+            router.add_properties(device_address=address)
+            self.router_endpoints[endpoint] = router
+            if existing is not None:
+                self.device_endpoints[endpoint] = router
+            try:
+                ip = self._extract_ip_from_address(address)
+            except ValueError:
+                ip = None
+            if ip is not None:
+                self.scanned_device_ips[ip] = router
+                for subnet in self.subnets:
+                    if ip in subnet:
+                        router.add_properties(subnet=subnet)
+                if not any(ip in subnet for subnet in self.subnets):
+                    self.scanner_node.add_properties(device_iri=router.node_iri)
+        router.add_connection(BACNET["router-discovery-source"], Literal(evidence))
+        for network in networks:
+            if not isinstance(network, int) or not 1 <= network <= 65534:
+                continue
+            router.add_properties(network_id=network)
+            self.scanned_networks.add(network)
+            routers = self.network_to_routers.setdefault(network, [])
+            if router.node_iri not in routers:
+                routers.append(router.node_iri)
+        return router
+
+    def _observe_device_route(self, i_am, graph: Graph) -> None:
+        """An I-Am's next hop proves routing even if the router has no Device object.
+
+        The remote station address identifies the device, not the router. A
+        ForwardedNPDU's BBMD source alone is likewise not routing evidence.
+        """
+        source = i_am.pduSource
+        network = getattr(source, "addrNet", None)
+        route = getattr(source, "addrRoute", None)
+        if route is not None and isinstance(network, int) and 1 <= network <= 65534:
+            self._record_router(route, [network], graph, "routed-iam")
+
+    def _start_device(self, i_am, graph: Graph):
+        """Observe every reply, but enrich each device/route only once per scan."""
+        self._observe_device_route(i_am, graph)
+        address = i_am.pduSource
+        key = (int(i_am.iAmDeviceIdentifier[1]), str(address),
+               str(getattr(address, "addrRoute", None)))
+        if key in self._enriched_devices:
+            return None
+        self._enriched_devices.add(key)
+        router = self.router_endpoints.get(str(address))
+        return router.node_iri if router else BACnetURI["//" + str(key[0])]
+
+    def _remember_device(self, address: Address, device: BACnetNode, graph: Graph) -> None:
+        endpoint = str(address)
+        self.device_endpoints[endpoint] = device
+        if endpoint in self.router_endpoints:
+            # A router may be learned before its own I-Am. Preserve both roles.
+            self.router_endpoints[endpoint] = DeviceRouterNode(graph, device.node_iri)
+        route = getattr(address, "addrRoute", None)
+        if route is not None and getattr(address, "addrNet", None) is not None:
+            device.add_connection(BACNET["router-observed"], Literal(str(route)))
+
+    def _observe_discovery(self, app: Application, graph: Graph) -> None:
+        """Keep learning late I-Ams and unsolicited router advertisements."""
+        original_indication = app.indication
+        original_router = app.nse.IAmRouterToNetwork
+
+        async def indication(apdu):
+            if isinstance(apdu, IAmRequest):
+                self._observe_device_route(apdu, graph)
+            return await original_indication(apdu)
+
+        async def router_announcement(adapter, npdu):
+            # Let the stack maintain its route cache and resolve query futures.
+            result = await original_router(adapter, npdu)
+            self._record_router(npdu.pduSource, npdu.iartnNetworkList, graph, "router-advertisement")
+            self._advertised_routers.add(str(npdu.pduSource))
+            return result
+
+        app.indication = indication
+        app.nse.IAmRouterToNetwork = router_announcement
+
     async def get_router_networks(self, app: Application, graph: Graph) -> None:
+        """Collect advertisements once and fill gaps using learned next hops.
+
+        Service-support bits describe application services, not network-layer
+        routing. They must never be used as a negative router capability test.
         """
-        Discover routers and their connected networks on the BACnet internetwork.
-
-        This method sends Who-Is-Router-To-Network requests for each network ID that
-        has been discovered during device scanning. It creates Router nodes in the graph
-        for each discovered router and associates them with their networks.
-
-        Who-is-router-to-network is called for individual networks found existing in
-        the graph from device broadcasts to prevent overloading the network.
-        Valid network ranges go from 1 to 65,534.
-
-        Args:
-            app (Application): The BACnet application object
-            graph (Graph): The RDF graph to populate with router information
-
-        Returns:
-            None
-        """
-        _log.debug("bacpypes3_scanner: get_router_networks")
-
-        # First, send a global Who-Is-Router-To-Network (no specific network)
-        # to discover all routers on the local network. This is the standard
-        # BACnet approach — all routers respond with their full network list.
-        # The 2-second timeout in bacpypes3 collects all responses.
-        try:
-            _log.info("Sending global Who-Is-Router-To-Network broadcast")
-            global_routers = await app.nse.who_is_router_to_network()
-            _log.info(f"Global Who-Is-Router-To-Network returned {len(global_routers)} response(s)")
-            for adapter, i_am_router_to_network in global_routers:
-                _log.info(
-                    f"Router {i_am_router_to_network.pduSource} serves networks: "
-                    f"{list(i_am_router_to_network.iartnNetworkList)}"
+        async def query(network=None, destination=None):
+            key = (network, str(destination) if destination is not None else None)
+            if key in self._router_queries:
+                return
+            self._router_queries.add(key)
+            _log.info("Discovering router networks: network=%s destination=%s", network, destination)
+            try:
+                answers = await app.nse.who_is_router_to_network(
+                    network=network, destination=destination,
                 )
-                router_pdu_source = i_am_router_to_network.pduSource
-                ip = self._extract_ip_from_address(router_pdu_source)
+                for _adapter, announcement in answers:
+                    self._record_router(
+                        announcement.pduSource, announcement.iartnNetworkList,
+                        graph, "router-advertisement",
+                    )
+                    self._advertised_routers.add(str(announcement.pduSource))
+            except (Exception, ErrorRejectAbortNack) as error:
+                # Silence is an unknown result, not evidence of a non-router.
+                _log.debug("Router query %s failed: %s", key, error)
 
-                existing_device = self.scanned_device_ips.get(ip)
-
-                if existing_device and isinstance(existing_device, DeviceNode):
-                    _log.debug(f"Merging device at {ip} into router (from global query)")
-                    device_iri = existing_device.node_iri
-                    device_instance = graph.value(subject=device_iri, predicate=BACNET["device-instance"])
-                    stored_properties = []
-                    for predicate, obj in graph.predicate_objects(device_iri):
-                        if predicate != RDF.type:
-                            stored_properties.append((predicate, obj))
-                    graph.remove((device_iri, None, None))
-                    router_device_iri = BACnetURI["//router/" + str(device_instance)]
-                    router_node = DeviceRouterNode(graph, router_device_iri)
-                    for predicate, obj in stored_properties:
-                        router_node.device.add_connection(predicate, obj)
-                    self.scanned_device_ips[ip] = router_node
-                elif existing_device and isinstance(existing_device, (RouterNode, DeviceRouterNode)):
-                    router_node = existing_device
-                else:
-                    router_iri = BACnetURI["//router/" + str(router_pdu_source)]
-                    router_node = RouterNode(graph, router_iri)
-                    self.scanned_device_ips[ip] = router_node
-
-                for net in i_am_router_to_network.iartnNetworkList:
-                    router_node.add_properties(network_id=net)
-                    if net not in self.network_to_routers:
-                        self.network_to_routers[net] = []
-                    if router_node.node_iri not in self.network_to_routers[net]:
-                        self.network_to_routers[net].append(router_node.node_iri)
-                    # Also add newly discovered networks to scanned_networks
-                    self.scanned_networks.add(net)
-
-                not_in_network = True
-                for subnet in self.subnets:
-                    if ip in subnet:
-                        not_in_network = False
-                        router_node.add_properties(subnet=subnet)
-                if not_in_network:
-                    self.scanner_node.add_properties(device_iri=router_node.node_iri)
-        except (Exception, ErrorRejectAbortNack) as e:
-            _log.error(f"Global Who-Is-Router-To-Network failed: {e}")
-
-        # Then send directed queries for any remaining networks not yet covered
-        networks_with_routers = set()
-        for net, rlist in self.network_to_routers.items():
-            if rlist:
-                networks_with_routers.add(net)
-
-        networks_to_query = self.scanned_networks - networks_with_routers
-        if networks_to_query:
-            _log.info(f"Sending directed Who-Is-Router-To-Network for {len(networks_to_query)} network(s) without routers: {sorted(networks_to_query)}")
-
-        for network_id in networks_to_query:
-          try:
-            _log.debug(f"Currently Processing network {network_id}")
-            routers = await app.nse.who_is_router_to_network(network=network_id)
-            _log.info(f"Directed Who-Is-Router-To-Network for network {network_id} returned {len(routers)} response(s)")
-            for adapter, i_am_router_to_network in routers:
-                _log.debug(
-                    f"adapter: {adapter} i_am_router_to_network: {i_am_router_to_network}"
-                )
-                router_pdu_source = i_am_router_to_network.pduSource
-                # Extract IP address from Address object (removing port if present)
-                ip = self._extract_ip_from_address(router_pdu_source)
-                
-                # Check if we already have a device at this IP address
-                existing_device = self.scanned_device_ips.get(ip)
-                
-                if existing_device and isinstance(existing_device, DeviceNode):
-                    # Convert existing device to a device+router by creating a new DeviceRouterNode
-                    _log.debug(f"Merging device at {ip} into router")
-                    
-                    # Use the existing device's IRI (which is based on device instance, not IP)
-                    device_iri = existing_device.node_iri
-                    
-                    # Extract device instance before removing triples from graph
-                    device_instance = graph.value(subject=device_iri, predicate=BACNET["device-instance"])
-                    
-                    # Store all existing properties from the old device node
-                    stored_properties = []
-                    for predicate, obj in graph.predicate_objects(device_iri):
-                        # Skip the type predicates since the new node will set the correct types
-                        if predicate != RDF.type:
-                            stored_properties.append((predicate, obj))
-                    
-                    # Remove the old device triples from the graph
-                    graph.remove((device_iri, None, None))
-                    
-                    # Create a DeviceRouterNode to replace the DeviceNode
-                    router_device_iri = BACnetURI["//router/" + str(device_instance)]
-                    router_node = DeviceRouterNode(graph, router_device_iri)
-                    
-                    # Restore all the stored properties to the new node
-                    for predicate, obj in stored_properties:
-                        router_node.device.add_connection(predicate, obj)
-                    
-                    # Update our tracking
-                    self.scanned_device_ips[ip] = router_node
-                
-                elif existing_device and isinstance(existing_device, (RouterNode, DeviceRouterNode)):
-                    # Already a router or device+router, just use it
-                    router_node = existing_device
-                else:
-                    # Create a standalone router node
-                    router_iri = BACnetURI["//router/" + str(router_pdu_source)]
-                    router_node = RouterNode(graph, router_iri)
-                    self.scanned_device_ips[ip] = router_node
-                
-                for net in i_am_router_to_network.iartnNetworkList:
-                    router_node.add_properties(network_id=net)
-                    # Track network -> router mapping for network node attributes
-                    if net not in self.network_to_routers:
-                        self.network_to_routers[net] = []
-                    if router_node.node_iri not in self.network_to_routers[net]:
-                        self.network_to_routers[net].append(router_node.node_iri)
-
-                not_in_network = True
-                for subnet in self.subnets:
-                    if ip in subnet:
-                        not_in_network = False
-                        router_node.add_properties(subnet=subnet)
-                if not_in_network:
-                    self.scanner_node.add_properties(device_iri=router_node.node_iri)
-          except (Exception, ErrorRejectAbortNack) as e:
-            _log.error(f"Error processing network {network_id}: {e}")
-            continue
-
-        networks_without_routers = sorted(self.scanned_networks - set(n for n, r in self.network_to_routers.items() if r))
-        if networks_without_routers:
-            _log.warning(f"get_router_networks completed: {len(self.network_to_routers)} network(s) have routers, "
-                         f"{len(networks_without_routers)} network(s) still without routers: {networks_without_routers}")
-        else:
-            _log.info(f"get_router_networks completed: all {len(self.scanned_networks)} network(s) have routers assigned")
-        _log.debug(f"network_to_routers: {dict(self.network_to_routers)}")
+        await query()
+        # Routing is already proven by an I-Am. Ask once for its complete
+        # network inventory only when no advertisement has supplied it.
+        for endpoint in list(self.router_endpoints):
+            if endpoint not in self._advertised_routers:
+                await query(destination=Address(endpoint))
+        for network in sorted(self.scanned_networks):
+            # Recheck after every answer: one router can cover many gaps.
+            if not self.network_to_routers.get(network):
+                await query(network=network)
+        missing = sorted(self.scanned_networks - self.network_to_routers.keys())
+        _log.info("Router discovery complete: %d routers, %d networks, unresolved=%s",
+                  len(self.router_endpoints), len(self.network_to_routers), missing)
 
     async def check_if_device_is_bbmd(
-        self, ase: BVLLServiceElement, device_address: Address
+        self, ase: BVLLServiceElement, device_address: Address, timeout: float = 5
     ) -> bool:
         """
         Check if a device is a BBMD by attempting to read its Broadcast Distribution Table.
@@ -1309,8 +1278,11 @@ class bacpypes3_scanner:
             bool: True if the device is a BBMD, False otherwise
         """
         _log.debug("bacpypes3_scanner: check_if_device_is_bbmd")
+        endpoint = str(device_address)
+        if endpoint in self._bbmd_checks:
+            return self._bbmd_checks[endpoint]
         try:
-            bdt = await ase.read_broadcast_distribution_table(device_address)
+            bdt = await ase.read_broadcast_distribution_table(device_address, timeout=timeout)
             # Extract IP address from Address object (removing port if present)
             ip = self._extract_ip_from_address(device_address)
             if bdt is not None and isinstance(ip, ipaddress.IPv4Address):
@@ -1320,10 +1292,14 @@ class bacpypes3_scanner:
                     for ipaddr in [ipaddress.ip_address(bdt_entry)]
                     if isinstance(ipaddr, ipaddress.IPv4Address)
                 ]
+                self._bbmd_checks[endpoint] = True
                 return True
         except (Exception, ErrorRejectAbortNack) as e:
             _log.debug(f"Device {device_address} is not a BBMD or check failed: {e}")
         _log.debug("check_if_device_is_bbmd Completed")
+        # Bound unsuccessful attempts too; this is not persisted as a negative
+        # capability claim, and a fresh scanner retries on the next scan.
+        self._bbmd_checks[endpoint] = False
         return False
 
     async def read_bbmd_fdt(
@@ -1412,7 +1388,7 @@ class bacpypes3_scanner:
         device_identifier: ObjectIdentifier,
     ) -> None:
         """
-        Read additional device properties (model_name, firmware_revision, device_name).
+        Read identity metadata and advertised application capabilities once.
 
         This method reads optional device properties and adds them to the device node.
         Errors are logged but do not prevent device discovery from continuing.
@@ -1430,15 +1406,25 @@ class bacpypes3_scanner:
             "object-name": "device-name",
             "model-name": "model-name",
             "firmware-revision": "firmware-revision",
+            "protocol-services-supported": "protocol-services-supported",
+            "protocol-object-types-supported": "protocol-object-types-supported",
         }
 
         for bacnet_prop, rdf_prop in properties_to_read.items():
+            key = (str(device_address), str(getattr(device_address, "addrRoute", None)),
+                   int(device_identifier[1]), bacnet_prop)
+            if key in self._device_property_reads:
+                continue
+            self._device_property_reads.add(key)
             try:
                 value = await asyncio.wait_for(
                     app.read_property(device_address, device_obj_id, bacnet_prop),
                     timeout=10.0,
                 )
                 if value is not None:
+                    # BACpypes3 bitstrings stringify to semicolon-separated
+                    # capability names, retaining unknown bit numbers. An empty
+                    # string records a successful read with no bits set.
                     device.add_connection(BACNET[rdf_prop], Literal(str(value)))
                     _log.debug(
                         f"Read {bacnet_prop}={value} from device {device_identifier[1]}"
@@ -1724,7 +1710,9 @@ class bacpypes3_scanner:
             for i_am in i_ams:
                 device_address: Address = i_am.pduSource
                 device_identifier: ObjectIdentifier = i_am.iAmDeviceIdentifier
-                device_iri = BACnetURI["//" + str(device_identifier[1])]
+                device_iri = self._start_device(i_am, graph)
+                if device_iri is None:
+                    continue
                 try:
                     # Extract IP address from Address object (removing port if present)
                     ip: Union[IPv4Address, IPv6Address] = self._extract_ip_from_address(device_address)
@@ -1743,6 +1731,8 @@ class bacpypes3_scanner:
                         device_address=device_address,
                         vendor_id=i_am.vendorID,
                     )
+
+                    self._remember_device(device_address, device, graph)
 
                     # Read additional device properties (model_name, firmware_revision, device_name)
                     await self.read_device_properties(
@@ -1799,6 +1789,7 @@ class bacpypes3_scanner:
                         vendor_id=i_am.vendorID,
                         network_id=device_address.addrNet,
                     )
+                    self._remember_device(device_address, device, graph)
                     try:
                         await self.read_device_properties(
                             app, device, device_address, device_identifier
@@ -1968,6 +1959,7 @@ class bacpypes3_scanner:
         sap.confirmation = _observing_confirmation
 
         await self.set_scanner_node(graph)
+        self._observe_discovery(app, graph)
 
         try:
             # Generate scavenge ranges
@@ -2059,15 +2051,13 @@ class bacpypes3_scanner:
                     for i_am in i_ams:
                         device_address: Address = i_am.pduSource
                         device_identifier: ObjectIdentifier = i_am.iAmDeviceIdentifier
-                        device_iri = BACnetURI["//" + str(device_identifier[1])]
+                        device_iri = self._start_device(i_am, graph)
+                        if device_iri is None:
+                            continue
                         
                         try:
                             # Extract IP address from Address object (removing port if present)
                             ip: Union[IPv4Address, IPv6Address] = self._extract_ip_from_address(device_address)
-                            
-                            # Skip if device already processed
-                            if ip in self.scanned_device_ips:
-                                continue
                             
                             device: Union[BBMDNode, DeviceNode]
                             if (
@@ -2084,6 +2074,8 @@ class bacpypes3_scanner:
                                 device_address=device_address,
                                 vendor_id=i_am.vendorID,
                             )
+
+                            self._remember_device(device_address, device, graph)
 
                             # Read additional device properties (model_name, firmware_revision, device_name)
                             await self.read_device_properties(
@@ -2135,6 +2127,8 @@ class bacpypes3_scanner:
                                 vendor_id=i_am.vendorID,
                                 network_id=device_address.addrNet,
                             )
+
+                            self._remember_device(device_address, device, graph)
 
                             # Read additional device properties (model_name, firmware_revision, device_name)
                             await self.read_device_properties(

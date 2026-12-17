@@ -15,7 +15,7 @@ from bacpypes3.rdf.core import BACNET
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from pyvis.network import Network
-from rdflib import Graph, Literal, Namespace  # type: ignore
+from rdflib import Graph, Literal, Namespace, RDF  # type: ignore
 from rdflib.compare import graph_diff, to_isomorphic
 from rdflib.extras.external_graph_libs import rdflib_to_networkx_digraph
 
@@ -248,6 +248,13 @@ def build_networkx_graph(g: Graph):
                 else:
                     node_data[str(u)] = {label: val}
                 remove_nodes.append(v)
+
+    # Infrastructure roles coexist with Device. Choose a stable display role
+    # instead of letting RDF iteration order hide a router as an ordinary device.
+    for role in ("Subnet", "Network", "Device", "Grasshopper", "Router", "BBMD"):
+        for subject in g.subjects(RDF.type, BACNET[role]):
+            if str(subject) in node_data:
+                node_data[str(subject)]["type"] = role
 
     for u, v in device_address_edges:
         if str(u) in node_data:

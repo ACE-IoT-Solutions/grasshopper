@@ -47,6 +47,29 @@ Grasshopper is an open-source project designed to tackle the complex world of sm
 
 ---
 
+## Router discovery and device capabilities
+
+During both full and scavenge scans, Grasshopper learns BACnet router next hops
+from routed I-Am replies and listens for router advertisements, including replies
+that arrive outside a Who-Is response window. Router identities include the UDP
+port. A forwarded broadcast alone identifies a BBMD, not a BACnet router.
+
+The graph records `router-observed` on routed devices and
+`router-discovery-source` on routers (`routed-iam` or `router-advertisement`).
+Device enrichment also reads `protocol-services-supported` and
+`protocol-object-types-supported`. These values contain semicolon-separated
+capability names, with numeric entries for bits unknown to BACpypes3. An empty
+value means the property was read successfully with no bits set; an absent value
+means no value was obtained. Application capability lists do not rule out
+network-layer routing support.
+
+Each scan enriches a device and route once, reuses BBMD check results, and avoids
+repeating identical router queries. A learned router is only queried directly
+for its network inventory if no advertisement has supplied it. Unsuccessful
+checks are bounded within the scan and are retried by a fresh scanner on the
+next scheduled scan. Device, router, and BBMD roles can coexist on the same graph
+node without dropping its metadata or references.
+
 ## Documentation: Setting Up the Grasshopper Open-Source Agent
 
 1. **Download and Install the VOLTTRON Platform**  

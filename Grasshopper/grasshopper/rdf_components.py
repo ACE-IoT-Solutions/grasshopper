@@ -124,6 +124,7 @@ class DeviceRouterTypeHandler(BaseTypeHandler):
     """
 
     def set_type(self, device):
+        device.add_connection(RDF.type, BACNET.Device)
         device.add_connection(RDF.type, BACNET.Router)
 
 

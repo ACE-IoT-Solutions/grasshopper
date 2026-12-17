@@ -52,13 +52,15 @@ jobs:
       
       - name: Build Python package
         working-directory: Grasshopper
-        run: uv build
+        run: uv build --out-dir "${{ github.workspace }}/dist"
       
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist
-          path: .
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
           if-no-files-found: error
   
   release:

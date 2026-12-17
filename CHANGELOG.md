@@ -13,6 +13,25 @@ Types of changes:
 - Fixed for any bug fixes.
 - Security in case of vulnerabilities.
 
+## [0.3.12] - 2026-12-17
+
+### Added
+
+- Learn router next hops from routed I-Am replies and unsolicited router advertisements.
+- Record supported BACnet services and object types in device graph metadata.
+
+### Changed
+
+- Reuse device enrichment and infrastructure probe results within each scan.
+- Query learned routers once for network inventory when no advertisement supplies it.
+
+### Fixed
+
+- Preserve device, router, and BBMD roles, metadata, and graph references during discovery.
+- Keep router endpoints with different UDP ports distinct and display infrastructure roles consistently.
+- Publish built Python packages as release assets instead of repository files.
+- Declare the DOMPurify dependency required by the frontend build.
+
 ## [0.3.2] - 2026-01-22
 
 ### Fixed
@@ -66,7 +85,8 @@ Types of changes:
 - Initial stable version for release
 
 
-[unreleased]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.2.0...develop
+[unreleased]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.3.11-beta.20260812205125...develop
+[0.3.12]: https://github.com/ACE-IoT-Solutions/grasshopper/releases?q=v0.3.12
 [0.1.1]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/ACE-IoT-Solutions/grasshopper/releases/tag/v0.1.0
