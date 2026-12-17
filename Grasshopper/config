@@ -1,4 +1,5 @@
 {
+    "data_dir": null,
     "scan_interval_secs": 120,
     "low_limit": 0,
     "high_limit": 4194303,

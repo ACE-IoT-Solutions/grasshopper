@@ -46,7 +46,7 @@ def get_agent_data_path(request: Request) -> str:
     Returns:
         str: Path to the agent data directory, or empty string if not found
     """
-    return str(request.app.extra.get("agent_data_path", ""))
+    return str(request.app.state.agent_data_path)
 
 
 def get_task_queue(request: Request) -> Any:

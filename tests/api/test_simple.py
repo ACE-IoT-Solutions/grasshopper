@@ -36,7 +36,7 @@ def test_client():
         os.makedirs(os.path.join(temp_dir, "network_config"), exist_ok=True)
 
         # Set app state
-        app.extra = {"agent_data_path": temp_dir}
+        app.state.agent_data_path = temp_dir
 
         # Return the app with TestClient
         with TestClient(app) as client:
@@ -50,3 +50,8 @@ def test_hello_endpoint(test_client):
     print(f"Response content: {response.content}")
     assert response.status_code == 200
     assert response.json() == {"message": "Hello, world!"}
+
+def test_application_configuration_uses_state():
+    app = create_app("ProductionConfig")
+    assert app.state.config.ENV == "production"
+    assert app.state.config.DEBUG is False

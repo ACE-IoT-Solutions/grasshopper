@@ -22,6 +22,13 @@ if importlib.util.find_spec("volttron") is None:
         ),
     }):
         from Grasshopper.grasshopper.bacpypes3_scanner import bacpypes3_scanner
+        # Keep production modules cached after removing the external logging
+        # stub, so agent and scanner tests patch the same class objects.
+        production_modules = {
+            name: module for name, module in sys.modules.items()
+            if name.startswith("Grasshopper.")
+        }
+    sys.modules.update(production_modules)
 else:
     from Grasshopper.grasshopper.bacpypes3_scanner import bacpypes3_scanner
 from Grasshopper.grasshopper.rdf_components import BBMDNode, DeviceNode

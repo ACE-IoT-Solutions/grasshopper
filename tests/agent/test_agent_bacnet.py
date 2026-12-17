@@ -11,18 +11,28 @@ from rdflib import Graph
 from tests.agent.conftest import mock_agent, mock_bacpypes3_scanner
 
 
-def test_who_is_broadcast_calls(mock_agent, mock_bacpypes3_scanner):
-    """Test that who_is_broadcast method makes the expected calls"""
-    # Set up test environment
-    with patch('grasshopper.agent.bacpypes3_scanner', return_value=mock_bacpypes3_scanner):
-        # Mock the agent methods
-        mock_agent.who_is_broadcast.return_value = None
-        
-        # Call who_is_broadcast
-        mock_agent.who_is_broadcast()
-        
-        # Verify that the method was called
-        mock_agent.who_is_broadcast.assert_called_once()
+def test_who_is_broadcast_calls(agent_module, tmp_path, monkeypatch):
+    """The scan wrapper completes before the populated graph is serialized."""
+    from bacpypes3.rdf.core import BACNET, BACnetURI
+    from rdflib import RDF
+
+    agent = agent_module.Grasshopper(data_dir=str(tmp_path / "persistent"))
+    agent.configure("config", "NEW", {})
+    node = BACnetURI["//123"]
+
+    async def scan(graph):
+        graph.add((node, RDF.type, BACNET.Device))
+
+    scanner = MagicMock()
+    scanner.get_device_and_router_with_scavenge = scan
+    factory = MagicMock(return_value=scanner)
+    monkeypatch.setattr(agent_module, "bacpypes3_scanner", factory)
+    with patch.object(agent_module.gevent, "spawn", side_effect=AssertionError("must not spawn None")):
+        agent.who_is_broadcast()
+    files = list((tmp_path / "persistent" / "ttl").glob("*.ttl"))
+    assert len(files) == 1
+    assert (node, RDF.type, BACNET.Device) in Graph().parse(files[0], format="turtle")
+    factory.assert_called_once()
 
 
 def test_bbmd_and_subnet_retrieval(mock_agent):

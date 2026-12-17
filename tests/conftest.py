@@ -33,7 +33,7 @@ def api_client():
         app.state.finished_task_queue = Queue()
         
         # Set app state in both locations used by the code
-        app.extra = {"agent_data_path": temp_dir}
+        app.state.agent_data_path = temp_dir
         
         # Return the app with TestClient
         with TestClient(app) as client:

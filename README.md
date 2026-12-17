@@ -102,7 +102,7 @@ node without dropping its metadata or references.
      volttron-ctl config store grasshopper config <path to config file>
      ```
    - Once the agent is installed and running, it should automatically check the network once a day (by default).
-   - Another option is to run the same installation from the volttron env. Once activated, run the following to install the same agent. If --force option is added, the agent will be overwritten. However, ttl files and compare files will remain persistent and will not be removed during this process. Example:
+   - Another option is to run the same installation from the volttron env. Before using `--force` or removing a legacy installation, follow the migration procedure below. Data inside the old agent directory can be removed by uninstalling it. Example:
      ```bash
      vctl install <path to grasshopper/Grasshopper files> --vip-identity grasshopper --tag gh --force
      ```
@@ -150,6 +150,7 @@ node without dropping its metadata or references.
 
 A sample configuration file is provided in the repository. The config file is a JSON file with the following fields:
 
+- **`data_dir`**: Optional persistent storage directory. Explicit configuration takes precedence over `GRASSHOPPER_DATA_DIR`; otherwise storage defaults to `$VOLTTRON_HOME/grasshopper-data` (`~/.volttron/grasshopper-data` when `VOLTTRON_HOME` is unset). Sentinel can select its own storage location without changing other installations. Scans, comparisons, network configuration, and `device_config.json` use this directory.
 - **`scan_interval_secs`**: Interval (in seconds) at which the agent will scan the network.
 - **`low_limit`**: Lower limit for a BACnet `who_is` scan.
 - **`high_limit`**: Upper limit for a BACnet `who_is` scan.
@@ -179,6 +180,7 @@ A sample configuration file is provided in the repository. The config file is a 
 
 ```json
 {
+    "data_dir": null,
     "scan_interval_secs": 86400,
     "low_limit": 0,
     "high_limit": 4194303,
@@ -209,3 +211,34 @@ A sample configuration file is provided in the repository. The config file is a 
     }
 }
 ```
+
+### Migrating data before replacing an agent
+
+Stop the old agent before migrating so scans and settings remain stable. Before
+removing it or running `vctl install --force`, copy its legacy
+`<agent-directory>/<agent-directory-name>.agent-data` directory to persistent
+storage. From this repository's root, the migration command can run without
+installing the replacement agent or VOLTTRON:
+
+```bash
+PYTHONPATH=./Grasshopper python -m grasshopper.data_paths \
+  --legacy-dir /path/to/old-agent/old-agent.agent-data
+```
+
+To select a different persistent location, pass `--data-dir /path/to/storage` and
+use the same `data_dir` in the replacement agent configuration (or set
+`GRASSHOPPER_DATA_DIR`). Environment variables and `~` are expanded in configured
+paths. Use a separate directory for each independent Grasshopper installation.
+
+Only continue with agent removal after migration exits successfully and the
+copied scans/settings have been verified. The command preserves all source files
+and never overwrites existing destination files. Conflicting legacy versions are
+retained under `legacy-imports/`; existing destination settings remain active.
+Migration errors return a nonzero status, leaving the old data available for a
+retry. Symlinks and special files require manual preservation before migration.
+
+At startup, Grasshopper also imports a legacy directory found under its current
+working directory before creating default settings or starting the API. Migration
+markers prevent unchanged legacy files from being imported repeatedly, including
+scans intentionally removed after uploading. Startup migration supplements the
+pre-removal command; it cannot recover data already deleted by an uninstall.

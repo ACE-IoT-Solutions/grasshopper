@@ -26,9 +26,11 @@ import sys
 import traceback
 from datetime import datetime
 from multiprocessing import Process, Queue
+from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional, cast
 
 import gevent
+from gevent.lock import BoundedSemaphore
 import grequests
 import uvicorn
 from bacpypes3.local.device import DeviceObject
@@ -50,6 +52,7 @@ from .api import (
     process_compare_rdf_queue,
 )
 from .bacpypes3_scanner import bacpypes3_scanner
+from .data_paths import legacy_data_dir, prepare_data_dir, resolve_data_dir
 from .version import __version__
 from .web_app import create_app
 
@@ -132,6 +135,7 @@ def grasshopper(config_path: str, **kwargs: Any) -> "Grasshopper":
         bacpypes_settings,
         webapp_settings,
         ttl_post_to_cloud,
+        data_dir=kwargs.pop("data_dir", config.get("data_dir")),
         **kwargs,
     )
 
@@ -151,6 +155,7 @@ class Grasshopper(Agent):
         bacpypes_settings: Optional[Dict[str, Any]] = None,
         webapp_settings: Optional[Dict[str, Any]] = None,
         ttl_post_to_cloud: Optional[Dict[str, Any]] = None,
+        data_dir: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(enable_web=True, **kwargs)
@@ -163,7 +168,7 @@ class Grasshopper(Agent):
         self.high_limit: int = high_limit
         self.device_broadcast_full_step_size: int = device_broadcast_full_step_size
         self.device_broadcast_empty_step_size: int = device_broadcast_empty_step_size
-        self.upload_lock = gevent.lock.BoundedSemaphore()
+        self.upload_lock = BoundedSemaphore()
         if bacpypes_settings is None:
             bacpypes_settings = {
                 "name": "Excelsior",
@@ -188,6 +193,7 @@ class Grasshopper(Agent):
             ttl_post_to_cloud = {"enabled": False, "url": "localhost"}
         self.ttl_post_to_cloud: Dict[str, Any] = ttl_post_to_cloud
         self.default_config: Dict[str, Any] = {
+            "data_dir": data_dir,
             "scan_interval_secs": scan_interval_secs,
             "low_limit": low_limit,
             "high_limit": high_limit,
@@ -200,11 +206,12 @@ class Grasshopper(Agent):
         self.http_server_process: Optional[Process] = None
         # Initialize agent_data_path early - configure() may run before onstart()
         # and the web server needs this path
-        current_dir = os.getcwd()
-        agent_name = os.path.basename(current_dir)
-        self.agent_data_path: str = os.path.join(current_dir, f"{agent_name}.agent-data")
+        self._legacy_data_path = legacy_data_dir(Path.cwd())
+        self.agent_data_path = str(resolve_data_dir(data_dir))
         self.app: Optional[FastAPI] = None
         self.vendor_info: Optional[VendorInfo] = None
+        # Configure prepares storage after selecting the configured destination,
+        # before starting the API or scans. Do not create an unused default here.
 
         # Set a default configuration to ensure that self.configure is called immediately to setup
         # the agent.
@@ -242,6 +249,11 @@ class Grasshopper(Agent):
 
         if config_name == "config":
             try:
+                destination = resolve_data_dir(config.get("data_dir"))
+                if str(destination) != self.agent_data_path:
+                    prepare_data_dir(destination, Path(self.agent_data_path), self._legacy_data_path)
+                    self.agent_data_path = str(destination)
+                self.post_configure()
                 self.scan_interval_secs = contents.get("scan_interval_secs", 86400)
                 self.low_limit = contents.get("low_limit", 0)
                 self.high_limit = contents.get("high_limit", 4194303)
@@ -336,7 +348,6 @@ class Grasshopper(Agent):
                 )
 
         _log.debug("Config completed")
-        self.post_configure()
 
     def _grequests_exception_handler(self, request: Any, exception: Exception) -> None:
         """
@@ -570,13 +581,9 @@ class Grasshopper(Agent):
                 self.scavenge_gap_threshold,
                 self.scavenge_gap_max_range,
             )
-            # This is a wrapper that returns None, but gevent.spawn expects a callable
-            # Using type ignore as this is a valid pattern even though the types don't
-            # align perfectly
-            # Spawn a task to run the async function
-            gevent.spawn(
-                self.run_async_function(scanner.get_device_and_router_with_scavenge, graph)  # type: ignore
-            )  # type: ignore
+            # Complete the scan before serializing its graph. The wrapper runs
+            # synchronously and returns None, which is not a spawn target.
+            self.run_async_function(scanner.get_device_and_router_with_scavenge, graph)
 
             rdf_path = os.path.join(
                 self.agent_data_path,
@@ -665,7 +672,7 @@ class Grasshopper(Agent):
 
         # Create FastAPI app
         app = create_app()
-        app.extra["agent_data_path"] = self.agent_data_path
+        app.state.agent_data_path = self.agent_data_path
         self.app = app
 
         _ctx = ssl.SSLContext(
@@ -961,24 +968,7 @@ class Grasshopper(Agent):
         # Set up device config
         _log.info("Setting up Device Config")
 
-        def get_agent_data_path(original_path: str) -> str:
-            """
-            Generate the agent data directory path.
-
-            Args:
-                original_path (str): The original path to the agent
-
-            Returns:
-                str: The path to the agent's data directory
-            """
-            agent_name = os.path.basename(original_path)
-            agent_data = f"{agent_name}.agent-data"
-            modified_path = os.path.join(original_path, agent_data)
-            return modified_path
-
-        current_dir = os.getcwd()
-        agent_data_path = get_agent_data_path(current_dir)
-        self.agent_data_path = agent_data_path
+        prepare_data_dir(Path(self.agent_data_path), self._legacy_data_path)
 
         device_config_path = os.path.join(self.agent_data_path, DEVICE_STATE_CONFIG)
         if not os.path.exists(device_config_path):

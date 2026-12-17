@@ -71,10 +71,10 @@ def create_app(config_class=None):
     # Set config based on provided class
     config_class_obj = globals().get(config_class)
     if not config_class_obj:
-        app.extra["config"] = DevelopmentConfig()
+        app.state.config = DevelopmentConfig()
         print(f"Config class '{config_class}' not found.")
     else:
-        app.extra["config"] = config_class_obj()
+        app.state.config = config_class_obj()
 
     # Static files setup
     try:

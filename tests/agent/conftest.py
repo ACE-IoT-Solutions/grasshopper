@@ -141,3 +141,47 @@ def mock_bacpypes3_scanner():
     mock_scanner_instance.get_device_and_router = MagicMock()
     mock_scanner.return_value = mock_scanner_instance
     return mock_scanner
+
+@pytest.fixture
+def agent_module(monkeypatch, tmp_path):
+    """Load the production agent with only its external VOLTTRON shell stubbed."""
+    import importlib
+    from types import ModuleType, SimpleNamespace
+
+    class AgentShell:
+        def __init__(self, **kwargs):
+            self.core = MockCore()
+            self.vip = MockVIP()
+
+    class CoreShell:
+        @staticmethod
+        def receiver(event):
+            return lambda function: function
+
+    class RemoteError(Exception):
+        pass
+
+    utils = SimpleNamespace(setup_logging=lambda: None, load_config=MagicMock(return_value={}))
+    modules = {}
+    for name in (
+        "volttron", "volttron.platform", "volttron.platform.agent",
+        "volttron.platform.messaging", "volttron.platform.messaging.health",
+        "volttron.platform.vip", "volttron.platform.vip.agent", "volttron.platform.jsonrpc",
+        "grequests",
+    ):
+        modules[name] = ModuleType(name)
+    modules["volttron.platform.agent"].utils = utils
+    modules["volttron.platform.vip.agent"].Agent = AgentShell
+    modules["volttron.platform.vip.agent"].Core = CoreShell
+    modules["volttron.platform.messaging.health"].STATUS_BAD = "BAD"
+    modules["volttron.platform.messaging.health"].STATUS_GOOD = "GOOD"
+    modules["volttron.platform.jsonrpc"].RemoteError = RemoteError
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VOLTTRON_HOME", str(tmp_path / "volttron-home"))
+    monkeypatch.delenv("GRASSHOPPER_DATA_DIR", raising=False)
+    name = "Grasshopper.grasshopper.agent"
+    with patch.dict(sys.modules, modules):
+        # Load the real class rather than testing a mock of the method itself.
+        sys.modules.pop(name, None)
+        module = importlib.import_module(name)
+        yield module

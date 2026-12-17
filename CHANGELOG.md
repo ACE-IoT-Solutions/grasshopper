@@ -13,6 +13,20 @@ Types of changes:
 - Fixed for any bug fixes.
 - Security in case of vulnerabilities.
 
+## [0.3.13] - 2026-12-17
+
+### Added
+
+- Configurable persistent storage through `data_dir` or `GRASSHOPPER_DATA_DIR`, defaulting to `$VOLTTRON_HOME/grasshopper-data`.
+- A standalone pre-removal legacy data migration command that preserves original files and conflicting versions.
+
+### Fixed
+
+- Call the synchronous scan wrapper directly and serialize the completed graph.
+- Store FastAPI configuration and data paths in `app.state`, including upstream test fixtures.
+- Initialize storage before starting the API or scheduling scans, and retain imported settings.
+- Avoid importing unchanged legacy scans again after they have been uploaded or deleted.
+
 ## [0.3.12] - 2026-12-17
 
 ### Added
@@ -85,7 +99,8 @@ Types of changes:
 - Initial stable version for release
 
 
-[unreleased]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.3.11-beta.20260812205125...develop
+[unreleased]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.3.12-beta.20261217212050...develop
+[0.3.13]: https://github.com/ACE-IoT-Solutions/grasshopper/releases?q=v0.3.13
 [0.3.12]: https://github.com/ACE-IoT-Solutions/grasshopper/releases?q=v0.3.12
 [0.1.1]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/ACE-IoT-Solutions/grasshopper/compare/v0.1.0...v0.1.1
